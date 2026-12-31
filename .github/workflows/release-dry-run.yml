@@ -23,6 +23,97 @@ jobs:
   build:
     uses: ./.github/workflows/release-build.yml
 
+  # CLB build (terrio-clb): the releases take their wheels from this run. On `gpt-cmdr-v*` tags and
+  # `main`, the extension modules in the two Windows wheels are signed as CLB Engineering Corporation
+  # with Azure Artifact Signing, and the signed wheels replace the unsigned ones under the same artifact
+  # names. There is no key: Azure trusts this repository's `signing` environment, and that environment
+  # admits only `main` and `gpt-cmdr-v*` tags. GitHub-hosted: signing needs PowerShell 7 and the Azure CLI.
+  sign-windows:
+    needs: build
+    # Also when another build job failed: the wheels are there, and unsigned ones must not be mistaken for signed.
+    if: ${{ !cancelled() && github.repository == 'CLB-Engineering-Corporation/terrio-clb' && (startsWith(github.ref, 'refs/tags/gpt-cmdr-v') || github.ref == 'refs/heads/main') }}
+    runs-on: windows-latest
+    timeout-minutes: 20
+    environment: signing
+    permissions:
+      contents: read
+      id-token: write # to sign in to Azure without a password
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: wheels-windows-*
+          path: wheels
+      # Each wheel is taken apart, its program is signed, and it is packed again, with the new hash in
+      # its RECORD.
+      - name: Unpack the wheels
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check wheel==0.45.1
+          for name in wheels-windows-latest-x64-auto wheels-windows-11-arm-aarch64-auto; do
+            python -m wheel unpack wheels/$name/*.whl --dest signing/$name
+          done
+      - name: Sign in to Azure
+        uses: Azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+      - name: Sign as CLB Engineering Corporation
+        uses: Azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: https://eus.codesigning.azure.net/
+          signing-account-name: clbengineering
+          certificate-profile-name: clb-public-trust
+          files-folder: ${{ github.workspace }}\signing
+          files-folder-filter: exe,dll,pyd
+          files-folder-recurse: true
+          file-digest: SHA256
+          # The certificate lasts three days; the time stamp keeps the signature valid after that.
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          # Use only the sign-in above.
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+      - name: Pack the signed wheels and check them
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($name in 'wheels-windows-latest-x64-auto', 'wheels-windows-11-arm-aarch64-auto') {
+            python -m wheel pack (Get-Item signing/$name/*).FullName --dest-dir wheels/$name
+            python -m wheel unpack (Get-Item wheels/$name/*.whl).FullName --dest shipped/$name
+          }
+          $programs = @(Get-ChildItem shipped -Recurse -File -Include *.exe, *.dll, *.pyd)
+          if ($programs.Count -ne 2) { throw "expected two extension modules, found $($programs.Count)" }
+          foreach ($program in $programs) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $program.FullName
+            $who = $signature.SignerCertificate.Subject
+            if ($signature.Status -ne 'Valid') { throw "$($program.Name): $($signature.Status), $($signature.StatusMessage)" }
+            if ($who -notlike 'CN=CLB Engineering Corporation,*') { throw "$($program.Name): signed by $who" }
+            if (!$signature.TimeStamperCertificate) { throw "$($program.Name): no time stamp" }
+            "$($program.Name): signed by $who"
+          }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-windows-latest-x64-auto
+          path: wheels/wheels-windows-latest-x64-auto
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-windows-11-arm-aarch64-auto
+          path: wheels/wheels-windows-11-arm-aarch64-auto
+          if-no-files-found: error
+          overwrite: true
+
   crates:
     runs-on: ["self-hosted", "Linux", "X64", "clb-ci-linux"]
     steps:
